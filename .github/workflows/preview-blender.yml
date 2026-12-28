@@ -1,0 +1,147 @@
+name: Preview 6 Key-Beat Stills (Blender 4.5)
+
+on:
+  workflow_dispatch:
+    inputs:
+      engine:
+        description: "Render engine"
+        required: true
+        default: "BLENDER_EEVEE_NEXT"
+        type: choice
+        options:
+          - BLENDER_EEVEE_NEXT
+          - CYCLES
+      resolution:
+        description: "Vertical 9:16 resolution"
+        required: true
+        default: "720x1280"
+        type: choice
+        options:
+          - 720x1280
+          - 1080x1920
+      eevee_samples:
+        description: "EEVEE Next samples"
+        required: false
+        default: "16"
+        type: string
+      cycles_samples:
+        description: "Cycles samples (CPU preview)"
+        required: false
+        default: "12"
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  preview:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install FFmpeg, xvfb & OpenGL deps
+        run: |
+          sudo apt-get -qq update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get -qq install -y \
+            ffmpeg xz-utils xvfb python3-pil \
+            libxi6 libxxf86vm1 libxfixes3 libxrender1 \
+            libgl1 libegl1 libglx-mesa0 libgl1-mesa-dri \
+            libxkbcommon0 libsm6 libice6 >/dev/null
+
+      - name: Resolve latest Blender 4.5 LTS version
+        id: bver
+        run: |
+          VER=$(curl -fsSL https://download.blender.org/release/Blender4.5/ \
+            | grep -oE 'blender-4\.5\.[0-9]+-linux-x64\.tar\.xz' \
+            | sed -E 's/blender-(4\.5\.[0-9]+)-linux-x64\.tar\.xz/\1/' \
+            | sort -Vu | tail -n 1)
+          if [ -z "$VER" ]; then VER="4.5.14"; fi
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+          echo "Resolved Blender version: $VER"
+
+      - name: Cache Blender 4.5 LTS
+        id: cache-blender
+        uses: actions/cache@v4
+        with:
+          path: /opt/blender
+          key: blender-linux-x64-${{ steps.bver.outputs.version }}
+
+      - name: Download & extract Blender 4.5 LTS
+        if: steps.cache-blender.outputs.cache-hit != 'true'
+        run: |
+          VER="${{ steps.bver.outputs.version }}"
+          URL="https://download.blender.org/release/Blender4.5/blender-${VER}-linux-x64.tar.xz"
+          echo "Downloading $URL"
+          wget -q "$URL" -O /tmp/blender.tar.xz
+          sudo mkdir -p /opt/blender
+          sudo tar -xf /tmp/blender.tar.xz --strip-components=1 -C /opt/blender
+          rm -f /tmp/blender.tar.xz
+
+      - name: Compute exact frame count from voiceover (if present)
+        id: timing
+        run: |
+          if [ -f "audio/nin_3e387e.wav" ]; then
+            DUR=$(ffprobe -v error -show_entries format=duration -of default=noprint_wrappers=1:nokey=1 audio/nin_3e387e.wav)
+          else
+            DUR="63.0"
+            echo "NOTE: audio/nin_3e387e.wav not found yet; using default ${DUR}s preview timeline."
+          fi
+          FRAMES=$(python3 -c "print(int(round(float('$DUR') * 30)))")
+          echo "duration=$DUR" >> "$GITHUB_OUTPUT"
+          echo "frames=$FRAMES" >> "$GITHUB_OUTPUT"
+          echo "DURATION=${DUR}s | TOTAL_FRAMES=${FRAMES}"
+
+      - name: Build .blend & render 6 key-beat preview stills
+        run: |
+          /opt/blender/blender --version
+          RES="${{ github.event.inputs.resolution || '720x1280' }}"
+          RX="${RES%x*}"
+          RY="${RES#*x}"
+          ENGINE="${{ github.event.inputs.engine || 'BLENDER_EEVEE_NEXT' }}"
+          ESAMP="${{ github.event.inputs.eevee_samples || '16' }}"
+          CSAMP="${{ github.event.inputs.cycles_samples || '12' }}"
+          mkdir -p previews
+          PREFIX=""
+          if [ "$ENGINE" = "BLENDER_EEVEE_NEXT" ]; then
+            PREFIX="xvfb-run -a"
+          fi
+          $PREFIX /opt/blender/blender -b --factory-startup --python-exit-code 1 \
+            --python build_flight_1549.py -- \
+            --out flight_1549.blend \
+            --total-frames "${{ steps.timing.outputs.frames }}" \
+            --fps 30 \
+            --engine "$ENGINE" \
+            --res-x "$RX" --res-y "$RY" \
+            --eevee-samples "$ESAMP" \
+            --cycles-samples "$CSAMP" \
+            --render-previews previews
+
+      - name: Build 3x2 contact sheet
+        run: |
+          python3 - <<'PY'
+          import glob, os
+          from PIL import Image, ImageDraw
+          stills = sorted(glob.glob("previews/*.png"))
+          print("Rendered stills:", stills)
+          assert len(stills) > 0, "No preview stills rendered!"
+          tw, th = 360, 640
+          sheet = Image.new("RGB", (tw * 3, th * 2), (12, 16, 22))
+          draw = ImageDraw.Draw(sheet)
+          for i, fp in enumerate(stills[:6]):
+              im = Image.open(fp).convert("RGB").resize((tw, th))
+              x, y = (i % 3) * tw, (i // 3) * th
+              sheet.paste(im, (x, y))
+              draw.rectangle([x + 6, y + 6, x + 240, y + 32], fill=(0, 0, 0))
+              draw.text((x + 12, y + 12), os.path.basename(fp).replace(".png", ""), fill=(255, 255, 255))
+          sheet.save("previews/preview_contact_sheet.png")
+          PY
+
+      - name: Upload preview stills & contact sheet
+        uses: actions/upload-artifact@v4
+        with:
+          name: flight-1549-previews
+          path: previews/
+          retention-days: 14

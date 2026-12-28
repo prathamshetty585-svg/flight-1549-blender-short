@@ -1,0 +1,335 @@
+name: Render Full 3D Video (Parallel Blender 4.5)
+
+on:
+  workflow_dispatch:
+    inputs:
+      engine:
+        description: "Render engine"
+        required: true
+        default: "BLENDER_EEVEE_NEXT"
+        type: choice
+        options:
+          - BLENDER_EEVEE_NEXT
+          - CYCLES
+      resolution:
+        description: "Vertical 9:16 resolution"
+        required: true
+        default: "720x1280"
+        type: choice
+        options:
+          - 720x1280
+          - 1080x1920
+      shards:
+        description: "Parallel cloud runners (6-16 recommended)"
+        required: true
+        default: "12"
+        type: choice
+        options:
+          - "6"
+          - "8"
+          - "10"
+          - "12"
+          - "16"
+      eevee_samples:
+        description: "EEVEE Next samples per frame"
+        required: false
+        default: "16"
+        type: string
+      cycles_samples:
+        description: "Cycles samples per frame"
+        required: false
+        default: "16"
+        type: string
+      duration_seconds:
+        description: "Fallback duration ONLY if audio/nin_3e387e.wav is absent"
+        required: false
+        default: "63.0"
+        type: string
+      mix_ambient_sfx:
+        description: "Mix subtle tension bed (-6dB, sharp cut 00:41) + sparse SFX"
+        required: false
+        default: false
+        type: boolean
+      create_release:
+        description: "Attach final MP4s to a GitHub Release for 1-tap mobile download"
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    outputs:
+      blender_version: ${{ steps.bver.outputs.version }}
+      total_frames: ${{ steps.timing.outputs.frames }}
+      duration: ${{ steps.timing.outputs.duration }}
+      has_audio: ${{ steps.timing.outputs.has_audio }}
+      matrix: ${{ steps.shards.outputs.matrix }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install FFmpeg, xvfb & OpenGL deps
+        run: |
+          sudo apt-get -qq update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get -qq install -y \
+            ffmpeg xz-utils xvfb \
+            libxi6 libxxf86vm1 libxfixes3 libxrender1 \
+            libgl1 libegl1 libglx-mesa0 libgl1-mesa-dri \
+            libxkbcommon0 libsm6 libice6 >/dev/null
+
+      - name: Resolve latest Blender 4.5 LTS version
+        id: bver
+        run: |
+          VER=$(curl -fsSL https://download.blender.org/release/Blender4.5/ \
+            | grep -oE 'blender-4\.5\.[0-9]+-linux-x64\.tar\.xz' \
+            | sed -E 's/blender-(4\.5\.[0-9]+)-linux-x64\.tar\.xz/\1/' \
+            | sort -Vu | tail -n 1)
+          if [ -z "$VER" ]; then VER="4.5.14"; fi
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Blender 4.5 LTS
+        id: cache-blender
+        uses: actions/cache@v4
+        with:
+          path: /opt/blender
+          key: blender-linux-x64-${{ steps.bver.outputs.version }}
+
+      - name: Download & extract Blender 4.5 LTS
+        if: steps.cache-blender.outputs.cache-hit != 'true'
+        run: |
+          VER="${{ steps.bver.outputs.version }}"
+          wget -q "https://download.blender.org/release/Blender4.5/blender-${VER}-linux-x64.tar.xz" -O /tmp/blender.tar.xz
+          sudo mkdir -p /opt/blender
+          sudo tar -xf /tmp/blender.tar.xz --strip-components=1 -C /opt/blender
+          rm -f /tmp/blender.tar.xz
+
+      - name: Compute exact TOTAL_FRAMES from voiceover
+        id: timing
+        run: |
+          if [ -f "audio/nin_3e387e.wav" ]; then
+            DUR=$(ffprobe -v error -show_entries format=duration -of default=noprint_wrappers=1:nokey=1 audio/nin_3e387e.wav)
+            HAS_AUDIO="true"
+          else
+            DUR="${{ github.event.inputs.duration_seconds }}"
+            HAS_AUDIO="false"
+            echo "WARNING: audio/nin_3e387e.wav missing; rendering silent ${DUR}s video."
+          fi
+          FRAMES=$(python3 -c "print(int(round(float('$DUR') * 30)))")
+          echo "duration=$DUR" >> "$GITHUB_OUTPUT"
+          echo "frames=$FRAMES" >> "$GITHUB_OUTPUT"
+          echo "has_audio=$HAS_AUDIO" >> "$GITHUB_OUTPUT"
+          echo "DURATION=${DUR}s | TOTAL_FRAMES=${FRAMES} | HAS_AUDIO=${HAS_AUDIO}"
+
+      - name: Compute shard ranges
+        id: shards
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json, math
+          total = int("${{ steps.timing.outputs.frames }}")
+          n = int("${{ github.event.inputs.shards }}")
+          chunk = math.ceil(total / n)
+          items = []
+          for i in range(n):
+              s = i * chunk + 1
+              e = min(total, (i + 1) * chunk)
+              if s <= e:
+                  items.append({"idx": f"{i:02d}", "start": s, "end": e})
+          print("matrix=" + json.dumps({"include": items}))
+          PY
+
+      - name: Build flight_1549.blend
+        run: |
+          RES="${{ github.event.inputs.resolution }}"
+          RX="${RES%x*}"
+          RY="${RES#*x}"
+          /opt/blender/blender -b --factory-startup --python-exit-code 1 \
+            --python build_flight_1549.py -- \
+            --out flight_1549.blend \
+            --total-frames "${{ steps.timing.outputs.frames }}" \
+            --fps 30 \
+            --engine "${{ github.event.inputs.engine }}" \
+            --res-x "$RX" --res-y "$RY" \
+            --eevee-samples "${{ github.event.inputs.eevee_samples }}" \
+            --cycles-samples "${{ github.event.inputs.cycles_samples }}"
+
+      - name: Upload .blend scene artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: flight-1549-blend
+          path: flight_1549.blend
+          retention-days: 3
+
+  render_shard:
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.prepare.outputs.matrix) }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download .blend scene artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: flight-1549-blend
+          path: .
+
+      - name: Install xvfb & OpenGL deps
+        run: |
+          sudo apt-get -qq update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get -qq install -y \
+            xz-utils xvfb \
+            libxi6 libxxf86vm1 libxfixes3 libxrender1 \
+            libgl1 libegl1 libglx-mesa0 libgl1-mesa-dri \
+            libxkbcommon0 libsm6 libice6 >/dev/null
+
+      - name: Cache Blender 4.5 LTS
+        id: cache-blender
+        uses: actions/cache@v4
+        with:
+          path: /opt/blender
+          key: blender-linux-x64-${{ needs.prepare.outputs.blender_version }}
+
+      - name: Download & extract Blender 4.5 LTS
+        if: steps.cache-blender.outputs.cache-hit != 'true'
+        run: |
+          VER="${{ needs.prepare.outputs.blender_version }}"
+          wget -q "https://download.blender.org/release/Blender4.5/blender-${VER}-linux-x64.tar.xz" -O /tmp/blender.tar.xz
+          sudo mkdir -p /opt/blender
+          sudo tar -xf /tmp/blender.tar.xz --strip-components=1 -C /opt/blender
+          rm -f /tmp/blender.tar.xz
+
+      - name: Render frames ${{ matrix.start }}..${{ matrix.end }}
+        run: |
+          mkdir -p frames
+          PREFIX=""
+          if [ "${{ github.event.inputs.engine }}" = "BLENDER_EEVEE_NEXT" ]; then
+            PREFIX="xvfb-run -a"
+          fi
+          $PREFIX /opt/blender/blender -b flight_1549.blend --python-exit-code 1 \
+            --python render_frames_resume.py -- \
+            --frames-dir frames \
+            --start "${{ matrix.start }}" \
+            --end "${{ matrix.end }}" \
+            --checkpoint-every 0
+
+      - name: Upload shard ${{ matrix.idx }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: frames-shard-${{ matrix.idx }}
+          path: frames/frame_*.png
+          retention-days: 3
+
+  assemble:
+    needs: [prepare, render_shard]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install FFmpeg & numpy
+        run: |
+          sudo apt-get -qq update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get -qq install -y ffmpeg python3-numpy >/dev/null
+
+      - name: Download all frame shards
+        uses: actions/download-artifact@v4
+        with:
+          pattern: frames-shard-*
+          merge-multiple: true
+          path: all_frames
+
+      - name: Verify frame sequence & encode MP4s
+        run: |
+          COUNT=$(ls -1 all_frames/frame_*.png | wc -l)
+          echo "Merged PNG frames: $COUNT / ${{ needs.prepare.outputs.total_frames }}"
+          mkdir -p dist
+
+          if [ "${{ needs.prepare.outputs.has_audio }}" = "true" ]; then
+            AUDIO_IN="audio/nin_3e387e.wav"
+            if [ "${{ github.event.inputs.mix_ambient_sfx }}" = "true" ]; then
+              python3 - <<'PY'
+          import subprocess, wave
+          import numpy as np
+          subprocess.run(["ffmpeg", "-y", "-i", "audio/nin_3e387e.wav", "-ar", "48000", "-ac", "1", "_voice_48k.wav"], check=True)
+          with wave.open("_voice_48k.wav", "rb") as wf:
+              sr = wf.getframerate()
+              raw = np.frombuffer(wf.readframes(wf.getnframes()), dtype=np.int16).astype(np.float32) / 32768.0
+          t = np.arange(len(raw), dtype=np.float32) / sr
+          active = raw[np.abs(raw) > 0.02]
+          v_rms = float(np.sqrt(np.mean(active ** 2))) if len(active) else 0.1
+          v_peak = float(np.max(np.abs(raw))) if len(raw) else 0.9
+          rng = np.random.default_rng(1549)
+          bed = 0.6 * np.sin(2 * np.pi * 55.0 * t) + 0.4 * np.sin(2 * np.pi * 82.4 * t)
+          env = np.where(t < 41.0, 1.0, np.where(t < 41.15, (41.15 - t) / 0.15, 0.0))
+          env = np.where(t > 56.0, np.clip((t - 56.0) / 2.0, 0.0, 0.45), env)
+          bed *= env
+          b_rms = float(np.sqrt(np.mean(bed[bed != 0] ** 2))) if np.any(bed != 0) else 1.0
+          bed *= (v_rms * 0.50) / max(1e-6, b_rms)
+          sfx = np.zeros_like(raw)
+          for c, w, a in [(21.8, 0.25, 0.45), (52.0, 1.10, 0.65)]:
+              m = (t >= c - 0.1) & (t <= c + w * 2.5)
+              e = np.exp(-np.maximum(0.0, t[m] - c) / w)
+              sfx[m] += rng.normal(0.0, 1.0, size=e.shape).astype(np.float32) * e * a
+          ms = float(np.max(np.abs(sfx))) if np.max(np.abs(sfx)) > 0 else 1.0
+          if ms > 0.70 * v_peak:
+              sfx *= (0.70 * v_peak) / ms
+          mixed = np.clip(raw + bed + sfx, -0.98, 0.98)
+          with wave.open("_mixed_master.wav", "wb") as wf:
+              wf.setnchannels(1); wf.setsampwidth(2); wf.setframerate(sr)
+              wf.writeframes((mixed * 32767.0).astype(np.int16).tobytes())
+          PY
+              AUDIO_IN="_mixed_master.wav"
+            fi
+            ffmpeg -y -framerate 30 -i all_frames/frame_%04d.png -i "$AUDIO_IN" \
+              -af "loudnorm=I=-14:TP=-1.0:LRA=11" \
+              -c:v libx264 -pix_fmt yuv420p -crf 18 -preset medium \
+              -c:a aac -b:a 192k -shortest -movflags +faststart \
+              dist/flight_1549_hudson.mp4
+          else
+            ffmpeg -y -framerate 30 -i all_frames/frame_%04d.png \
+              -c:v libx264 -pix_fmt yuv420p -crf 18 -preset medium -movflags +faststart \
+              dist/flight_1549_hudson.mp4
+          fi
+
+          # Mobile/WhatsApp share copy (<16 MB target)
+          if [ "${{ needs.prepare.outputs.has_audio }}" = "true" ]; then
+            ffmpeg -y -i dist/flight_1549_hudson.mp4 \
+              -c:v libx264 -pix_fmt yuv420p -crf 23 -maxrate 1750k -bufsize 3500k \
+              -c:a aac -b:a 128k -movflags +faststart \
+              dist/flight_1549_hudson_whatsapp.mp4
+          else
+            ffmpeg -y -i dist/flight_1549_hudson.mp4 \
+              -c:v libx264 -pix_fmt yuv420p -crf 23 -maxrate 1750k -bufsize 3500k \
+              -movflags +faststart \
+              dist/flight_1549_hudson_whatsapp.mp4
+          fi
+          ls -lh dist/
+
+      - name: Upload final MP4 artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: flight-1549-final-mp4
+          path: dist/*.mp4
+          retention-days: 30
+
+      - name: Publish Release for 1-tap mobile download
+        if: github.event.inputs.create_release == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="render-${{ github.run_number }}"
+          gh release create "$TAG" dist/*.mp4 \
+            --title "Flight 1549 Render #${{ github.run_number }}" \
+            --notes "Real Blender 4.5 LTS render (${{ github.event.inputs.engine }}, ${{ github.event.inputs.resolution }}, 30 FPS, no burned captions)."
